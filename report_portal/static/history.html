@@ -16,7 +16,7 @@
     <aside class="sidebar"><div class="sidebar-title"><span>报表定义</span><button id="new-report" class="primary small">＋ 新建</button></div><input id="report-search" type="search" aria-label="搜索报表" placeholder="搜索名称或说明"><div id="report-list" class="report-list"></div><div class="sidebar-foot"><span class="status-pill">● SQLite</span><span id="database-path"></span></div></aside>
     <section class="workspace">
       <div id="workspace-overview" class="workspace-overview" aria-label="报表概况"></div>
-      <nav class="page-nav" aria-label="报表功能页面"><a class="" href="/definition">报表定义</a><a class="" href="/results">运行结果</a><a class="active" href="/history">执行历史</a></nav>
+      <nav class="page-nav" aria-label="报表功能页面"><a class="" href="/definition">报表定义</a><a class="" href="/results">运行结果</a><a class="active" href="/history">执行历史</a><a class="" href="/runtime-logs" target="_blank" rel="noopener">运行日志</a></nav>
             <section id="runs-panel" class="panel page-panel">
         <div class="panel-heading"><div><div class="eyebrow">RUN HISTORY</div><h2>执行历史</h2></div><button id="refresh-runs" class="ghost">刷新</button></div>
         <div class="history-filters"><input id="run-search" type="search" aria-label="搜索执行历史" placeholder="报表名称或参数"><select id="run-status-filter" aria-label="运行状态"><option value="">全部状态</option><option value="success">成功</option><option value="failed">失败</option><option value="running">运行中</option></select><select id="run-trigger-filter" aria-label="触发来源"><option value="">全部来源</option><option value="manual">人工触发</option><option value="scheduled">定时触发</option><option value="legacy">旧版记录</option></select><button id="reset-run-filters" class="ghost small">清除筛选</button><span class="hint">查询全部历史 · 当前页每 5 秒刷新 · 时间按浏览器时区显示</span></div>

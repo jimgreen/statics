@@ -29,8 +29,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if __package__:
     from .result_store import page_options, result_page, write_result_store
+    from .rtdb_schema import sync_rtdb_schema
 else:
     from result_store import page_options, result_page, write_result_store
+    from rtdb_schema import sync_rtdb_schema
 
 
 ROOT = Path(__file__).resolve().parent
@@ -137,6 +139,7 @@ def init_db() -> None:
     with connection() as conn:
         conn.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
@@ -247,6 +250,7 @@ def init_db() -> None:
                     None,
                 ),
             )
+        sync_rtdb_schema(conn, DB_PATH.stem)
 
 
 def row_to_report(row: sqlite3.Row) -> dict[str, Any]:
@@ -871,6 +875,19 @@ def evaluate_formula(formula: str, rows: list[dict[str, Any]]) -> float | str:
     return float(value)
 
 
+def _get_portal_runtime_log():
+    """获取按天存储、默认 90 天清理的 Statics 统计报表运行日志器。"""
+    try:
+        from report_portal.runtime_log import configure_runtime_logger, get_runtime_logger
+    except ImportError:
+        from runtime_log import configure_runtime_logger, get_runtime_logger
+    cur = get_runtime_logger()
+    log_dir = (OUTPUT_DIR / "logs").resolve()
+    if cur is not None and cur.log_dir == log_dir:
+        return cur
+    return configure_runtime_logger(log_dir, module="statics", env_prefix="STATICS")
+
+
 def evaluate_formulas(report: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     results = []
     for item in report.get("formulas", []):
@@ -878,6 +895,15 @@ def evaluate_formulas(report: dict[str, Any], rows: list[dict[str, Any]]) -> lis
             value: Any = evaluate_formula(item["formula"], rows)
         except Exception as exc:  # noqa: BLE001 - show formula errors in the report
             value = f"#ERROR: {exc}"
+            _get_portal_runtime_log().log_throttled(
+                f"statics:formula:{report.get('id')}:{item.get('name')}",
+                "WARNING",
+                "formula",
+                "formula_eval_error",
+                f"报表 {report.get('name', report.get('id'))} 统计公式 [{item.get('name')}] 计算失败：{item.get('formula')}",
+                cooldown_sec=60.0,
+                exc=exc,
+            )
         results.append({"name": item["name"], "formula": item["formula"], "value": value})
     return results
 
@@ -1425,8 +1451,11 @@ def execute_report(report_id: int, supplied_parameters: dict[str, Any] | None = 
         metrics['query_ms'] = round((time.perf_counter() - query_clock) * 1000, 2)
         output_clock = time.perf_counter()
         summaries = evaluate_formulas(report, rows)
+        formula_err_cnt = sum(1 for s in summaries if isinstance(s.get("value"), str) and s["value"].startswith("#ERROR"))
         output_dir = write_outputs(report, rows, run_id, summaries, query_params, columns)
         metrics.update(json.loads((output_dir / 'metrics.json').read_text(encoding='utf-8')))
+        if formula_err_cnt > 0:
+            metrics['formula_error_count'] = formula_err_cnt
         metrics['output_ms'] = round((time.perf_counter() - output_clock) * 1000, 2)
         metrics['duration_ms'] = round((time.perf_counter() - started_clock) * 1000, 2)
         finished = utc_now()
@@ -1437,6 +1466,13 @@ def execute_report(report_id: int, supplied_parameters: dict[str, Any] | None = 
             )
         return get_run(run_id) or {"id": run_id, "status": "success"}
     except Exception as exc:
+        _get_portal_runtime_log().log(
+            "ERROR",
+            "report",
+            "execute_report_failed",
+            f"报表生成执行失败 report_id={report_id} run_id={run_id}",
+            exc=exc,
+        )
         metrics['duration_ms'] = round((time.perf_counter() - started_clock) * 1000, 2)
         with connection() as conn:
             conn.execute("UPDATE runs SET status=?, finished_at=?, error=?, metrics=? WHERE id=?",
@@ -1530,6 +1566,7 @@ class Scheduler:
         try:
             execute_report(report_id, parameters, "scheduled" if scheduled_for else "manual", scheduled_for, snapshot)
         except Exception as exc:
+            _get_portal_runtime_log().log("ERROR", "worker", "report_worker_failed", f"报表异步工作线程失败 report_id={report_id}", exc=exc)
             print(f"Report {report_id} failed: {exc}")
         finally:
             with self.lock:
@@ -1550,7 +1587,11 @@ class Scheduler:
                 continue
             try:
                 self.dispatch_due()
+                self._last_error = ""
+                _get_portal_runtime_log().clear_throttle("statics:sched_loop", "统计报表调度主循环已恢复正常", log_type="scheduler", event="loop_recovered")
             except Exception as exc:
+                self._last_error = str(exc)
+                _get_portal_runtime_log().log_throttled("statics:sched_loop", "ERROR", "scheduler", "scheduler_loop_error", "统计报表后台调度主循环异常", cooldown_sec=60.0, exc=exc)
                 print(f"Scheduler error: {exc}")
 
     def status(self) -> dict[str, Any]:
@@ -1559,6 +1600,7 @@ class Scheduler:
                 "running": self.running, "paused": self.paused,
                 "active_runs": list(self.active), "database": str(DB_PATH),
                 "default_timezone": DEFAULT_TIMEZONE, "server_time": iso(utc_now()),
+                "last_scheduler_error": getattr(self, "_last_error", ""),
             }
 
 
@@ -1622,7 +1664,52 @@ class PortalHandler(BaseHTTPRequestHandler):
                 "/history": "history.html",
                 "/history.html": "history.html",
             }
-            if path in page_files:
+            if path in ("/runtime-logs", "/runtime-logs.html"):
+                try:
+                    from report_portal.runtime_log import render_runtime_log_viewer_html
+                except ImportError:
+                    from runtime_log import render_runtime_log_viewer_html
+                data = render_runtime_log_viewer_html(
+                    module_title="Statics 统计报表运行日志 (.log)",
+                    api_prefix="/api/logs",
+                    back_url="/definition",
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif path == "/api/logs/files":
+                self.send_json(_get_portal_runtime_log().list_files(
+                    date_str=query.get("date", [""])[0],
+                    name_filter=query.get("name", [""])[0],
+                ))
+            elif path == "/api/logs/read":
+                raw_lim = query.get("limit", ["500"])[0]
+                lim = int(raw_lim) if str(raw_lim).isdigit() else 500
+                try:
+                    self.send_json(_get_portal_runtime_log().read_logs(
+                        file_name=query.get("file", [""])[0],
+                        date_str=query.get("date", [""])[0],
+                        name_filter=query.get("name", [""])[0],
+                        level=query.get("level", [""])[0],
+                        log_type=query.get("type", [""])[0],
+                        keyword=query.get("keyword", [""])[0],
+                        limit=lim,
+                        order=query.get("order", ["desc"])[0],
+                    ))
+                except FileNotFoundError as exc:
+                    self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            elif path == "/api/logs/download":
+                try:
+                    fpath = _get_portal_runtime_log().resolve_file_path(query.get("file", [""])[0])
+                    self.send_file(fpath, "text/plain; charset=utf-8", fpath.name)
+                except FileNotFoundError as exc:
+                    self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            elif path == "/api/logs/config":
+                self.send_json(_get_portal_runtime_log().get_config())
+            elif path in page_files:
                 self.send_file(STATIC_DIR / page_files[path], "text/html; charset=utf-8")
             elif path.startswith("/static/"):
                 rel = unquote(path.removeprefix("/static/")).replace("\\", "/")
@@ -1671,20 +1758,25 @@ class PortalHandler(BaseHTTPRequestHandler):
                     self.send_json(run)
             elif path == "/api/database/tables":
                 with connection() as conn:
-                    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
+                    rows = conn.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                        AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'rtdb_schema_*' ORDER BY name
+                    """).fetchall()
                 self.send_json({"items": [row[0] for row in rows]})
             else:
                 self.send_json({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
         except (ValueError, json.JSONDecodeError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # noqa: BLE001 - keep API errors visible
+            _get_portal_runtime_log().log_throttled(f"statics:get:{path}", "ERROR", "http", "get_500", f"GET {path} 服务端内部异常", cooldown_sec=15.0, exc=exc)
             self.send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self) -> None:  # noqa: N802
         path, _ = self.route()
         try:
             payload = self.read_json()
-            if path == "/api/process/start":
+            if path == "/api/logs/cleanup":
+                self.send_json(_get_portal_runtime_log().cleanup_expired(force=True))
+            elif path == "/api/process/start":
                 SCHEDULER.start()
                 self.send_json(SCHEDULER.status())
             elif path == "/api/process/stop":
@@ -1733,11 +1825,18 @@ class PortalHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError, sqlite3.IntegrityError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # noqa: BLE001
+            _get_portal_runtime_log().log_throttled(f"statics:post_put:{path}", "ERROR", "http", "write_500", f"写接口 {path} 服务端内部异常", cooldown_sec=15.0, exc=exc)
             self.send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_PUT(self) -> None:  # noqa: N802
         path, _ = self.route()
         try:
+            if path == "/api/logs/config":
+                payload = self.read_json()
+                if "retention_days" not in payload:
+                    raise ValueError("缺少 retention_days 参数")
+                self.send_json(_get_portal_runtime_log().set_retention_days(payload["retention_days"]))
+                return
             if not path.startswith("/api/reports/"):
                 self.send_json({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
                 return
@@ -1769,6 +1868,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError, sqlite3.IntegrityError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # noqa: BLE001
+            _get_portal_runtime_log().log_throttled(f"statics:post_put:{path}", "ERROR", "http", "write_500", f"写接口 {path} 服务端内部异常", cooldown_sec=15.0, exc=exc)
             self.send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_DELETE(self) -> None:  # noqa: N802
