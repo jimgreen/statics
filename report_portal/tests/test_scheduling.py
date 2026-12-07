@@ -1,5 +1,6 @@
 """Isolated scheduler/API regression tests; never use the deployed database."""
 import json
+import sqlite3
 import tempfile
 import threading
 import time
@@ -238,10 +239,24 @@ class PortalScheduling(unittest.TestCase):
             conn.execute('DROP INDEX IF EXISTS reports_due_idx')
             for field in ('schedule_type','schedule_time','schedule_timezone'):
                 conn.execute(f'ALTER TABLE reports DROP COLUMN {field}')
+            conn.execute('CREATE TABLE measurements (id INTEGER PRIMARY KEY, value REAL)')
+        with patch.object(app, 'sync_rtdb_schema', side_effect=RuntimeError('schema sync failed')):
+            with self.assertRaisesRegex(RuntimeError, 'schema sync failed'):
+                app.init_db()
+        with app.connection() as conn:
+            self.assertNotIn('schedule_type', [row[1] for row in conn.execute('PRAGMA table_info(reports)')])
         app.init_db()
         self.assertEqual(app.get_report(report['id'])['schedule_type'],'interval')
         app.init_db()
         self.assertEqual(app.get_report(report['id'])['schedule_type'],'interval')
+        with app.connection() as conn:
+            self.assertEqual(conn.execute('SELECT storage_format FROM rtdb_schema_database').fetchone()[0], 'native')
+            for table in ('reports', 'runs', 'measurements'):
+                physical = [row[1] for row in conn.execute('SELECT * FROM pragma_table_info(?)', (table,))]
+                definition = [row[0] for row in conn.execute(
+                    'SELECT eng_name FROM rtdb_schema_columns WHERE table_name=? ORDER BY ordinal', (table,)
+                )]
+                self.assertEqual(definition, physical)
 
     def test_stop_start_uses_distinct_loop_events(self):
         scheduler=app.Scheduler()
@@ -274,6 +289,99 @@ class PortalScheduling(unittest.TestCase):
                     threads=list(self.scheduler.active.values())
                 for thread in threads:
                     thread.join(3)
+
+    def test_connection_enables_wal_and_concurrent_write_under_long_reader(self):
+        """验证连接启用 WAL / NORMAL / busy_timeout=30000，且长只读查询期间前台保存与调度写入不阻塞。"""
+        with app.connection() as conn:
+            self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+            self.assertEqual(int(conn.execute("PRAGMA synchronous").fetchone()[0]), 1)
+            self.assertEqual(int(conn.execute("PRAGMA busy_timeout").fetchone()[0]), 30000)
+
+        report = self.create()
+        now = self.due(report)
+        # 模拟后台长报表只读查询持有读快照事务
+        reader = app.connection()
+        try:
+            reader.execute("PRAGMA query_only = ON")
+            reader.execute("BEGIN")
+            self.assertIsNotNone(reader.execute("SELECT id FROM reports WHERE id=?", (report["id"],)).fetchone())
+
+            # WAL 模式下前台 PUT 保存与调度器写入均不应被长读事务阻塞
+            saved = self.request("PUT", f"/api/reports/{report['id']}", {"description": "长查询期间保存"})
+            self.assertEqual(saved["description"], "长查询期间保存")
+            self.scheduler.dispatch_due(now)
+            run = self.wait_run(report["id"])
+            self.assertEqual(run["status"], "success")
+        finally:
+            reader.rollback()
+            reader.close()
+
+    def test_write_paths_auto_retry_on_transient_database_locked(self):
+        """模拟瞬时 database is locked，验证 run_write_transaction / do_PUT / Scheduler.trigger 自动重试成功。"""
+        report = self.create()
+        attempts = {"count": 0}
+
+        def flaky_write(conn):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            conn.execute("UPDATE reports SET description=? WHERE id=?", ("重试成功", report["id"]))
+            return "ok"
+
+        self.assertEqual(app.run_write_transaction(flaky_write, base_delay=0.005), "ok")
+        self.assertEqual(attempts["count"], 3)
+        self.assertEqual(app.get_report(report["id"])["description"], "重试成功")
+
+        # 非锁类 OperationalError 应立即失败，不进行重试
+        non_busy_calls = {"count": 0}
+
+        def syntax_error(conn):
+            non_busy_calls["count"] += 1
+            raise sqlite3.OperationalError("no such column: missing_col")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            app.run_write_transaction(syntax_error, base_delay=0.005)
+        self.assertEqual(non_busy_calls["count"], 1)
+
+        # 验证 PUT /api/reports/<id> 与 Scheduler.trigger 遇到 BEGIN IMMEDIATE 瞬时锁冲突时可自动恢复
+        original_connection = app.connection
+        lock_state = {"remaining": 2}
+
+        class TransientLockedConnection:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                if sql.strip().upper() == "BEGIN IMMEDIATE" and lock_state["remaining"] > 0:
+                    lock_state["remaining"] -= 1
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        def flaky_connection():
+            return TransientLockedConnection(original_connection())
+
+        with patch.object(app, "connection", side_effect=flaky_connection), \
+                patch.object(app, "SQLITE_WRITE_RETRY_BASE_DELAY", 0.005):
+            updated = self.request("PUT", f"/api/reports/{report['id']}", {"description": "PUT退避重试成功"})
+            self.assertEqual(updated["description"], "PUT退避重试成功")
+            self.assertEqual(lock_state["remaining"], 0)
+
+            lock_state["remaining"] = 2
+            now = self.due(report)
+            self.scheduler.dispatch_due(now)
+            self.assertEqual(lock_state["remaining"], 0)
+        run = self.wait_run(report["id"])
+        self.assertEqual(run["status"], "success")
 
 
 if __name__ == '__main__':

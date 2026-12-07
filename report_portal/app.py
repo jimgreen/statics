@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -83,6 +83,42 @@ def json_value(value: Any) -> Any:
         return str(value)
 
 
+SQLITE_BUSY_TIMEOUT_MS = 30000
+SQLITE_WRITE_RETRY_ATTEMPTS = 6
+SQLITE_WRITE_RETRY_BASE_DELAY = 0.05
+SQLITE_WRITE_RETRY_MAX_DELAY = 0.5
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    """判断异常是否为 SQLite 瞬时锁冲突（SQLITE_BUSY / SQLITE_LOCKED）。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in {
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+    }:
+        return True
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _ensure_wal_mode(conn: sqlite3.Connection) -> None:
+    """确保数据库启用 WAL 日志模式，避免长查询在回滚日志模式下阻塞前台与调度器写入。"""
+    current_row = conn.execute("PRAGMA journal_mode").fetchone()
+    current_mode = str(current_row[0]).lower() if current_row and current_row[0] else ""
+    if current_mode == "wal":
+        return
+    for attempt in range(SQLITE_WRITE_RETRY_ATTEMPTS):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc) or attempt + 1 >= SQLITE_WRITE_RETRY_ATTEMPTS:
+                raise
+            time.sleep(min(SQLITE_WRITE_RETRY_MAX_DELAY, SQLITE_WRITE_RETRY_BASE_DELAY * (2 ** attempt)))
+
+
 class PortalConnection(sqlite3.Connection):
     def __exit__(self, *args: Any) -> Any:
         try:
@@ -93,10 +129,39 @@ class PortalConnection(sqlite3.Connection):
 
 def connection() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=20, factory=PortalConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0, factory=PortalConnection)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        _ensure_wal_mode(conn)
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def run_write_transaction(
+    action: Callable[[sqlite3.Connection], Any],
+    *,
+    immediate: bool = True,
+    max_attempts: int = SQLITE_WRITE_RETRY_ATTEMPTS,
+    base_delay: float = SQLITE_WRITE_RETRY_BASE_DELAY,
+) -> Any:
+    """在独立事务中执行 SQLite 写操作；遇到瞬时 SQLITE_BUSY / database is locked 时指数退避重试。"""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            with connection() as conn:
+                if immediate:
+                    conn.execute("BEGIN IMMEDIATE")
+                return action(conn)
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc) or attempt + 1 >= attempts:
+                raise
+            time.sleep(min(SQLITE_WRITE_RETRY_MAX_DELAY, base_delay * (2 ** attempt)))
 
 
 def seed_demo_database(conn: sqlite3.Connection) -> None:
@@ -136,7 +201,8 @@ def seed_demo_database(conn: sqlite3.Connection) -> None:
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with connection() as conn:
+
+    def _migrate(conn: sqlite3.Connection) -> None:
         conn.executescript(
             """
             BEGIN IMMEDIATE;
@@ -252,6 +318,8 @@ def init_db() -> None:
             )
         sync_rtdb_schema(conn, DB_PATH.stem)
 
+    run_write_transaction(_migrate, immediate=False)
+
 
 def row_to_report(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
@@ -340,7 +408,8 @@ def duplicate_report(report_id: int) -> dict[str, Any]:
         name = f"{base_name} {suffix}"
         suffix += 1
     now = utc_now()
-    with connection() as conn:
+
+    def _insert_copy(conn: sqlite3.Connection) -> int:
         cursor = conn.execute(
             """
             INSERT INTO reports
@@ -350,7 +419,9 @@ def duplicate_report(report_id: int) -> dict[str, Any]:
             """,
             (name, source["description"], source["sql"], source["chart_type"], source["x_column"], source["y_column"], json.dumps(source["formulas"], ensure_ascii=False), json.dumps(source["parameters"], ensure_ascii=False), json.dumps(source["layout"], ensure_ascii=False), json.dumps(source["output_formats"], ensure_ascii=False), source["schedule_minutes"], source["schedule_type"], source["schedule_time"], source["schedule_timezone"], 0, iso(now), iso(now), None),
         )
-        new_id = cursor.lastrowid
+        return int(cursor.lastrowid)
+
+    new_id = run_write_transaction(_insert_copy)
     return get_report(new_id) or {"id": new_id, "name": name}
 
 
@@ -1431,17 +1502,23 @@ def execute_report(report_id: int, supplied_parameters: dict[str, Any] | None = 
     started = utc_now()
     started_clock = time.perf_counter()
     metrics = {}
-    with connection() as conn:
-        cursor = conn.execute(
-            "INSERT INTO runs(report_id, status, started_at, trigger_type, scheduled_for, schedule_snapshot) VALUES (?, ?, ?, ?, ?, ?)",
-            (report_id, "running", iso(started), trigger_type, scheduled_for,
-             json.dumps({key: report[key] for key in SCHEDULE_FIELDS}, ensure_ascii=False)),
+    run_id = run_write_transaction(
+        lambda conn: int(
+            conn.execute(
+                "INSERT INTO runs(report_id, status, started_at, trigger_type, scheduled_for, schedule_snapshot) VALUES (?, ?, ?, ?, ?, ?)",
+                (report_id, "running", iso(started), trigger_type, scheduled_for,
+                 json.dumps({key: report[key] for key in SCHEDULE_FIELDS}, ensure_ascii=False)),
+            ).lastrowid
         )
-        run_id = cursor.lastrowid
+    )
     try:
         query_params = normalize_run_parameters(report, supplied_parameters)
-        with connection() as conn:
-            conn.execute("UPDATE runs SET parameters=? WHERE id=?", (json.dumps(query_params, ensure_ascii=False), run_id))
+        run_write_transaction(
+            lambda conn: conn.execute(
+                "UPDATE runs SET parameters=? WHERE id=?",
+                (json.dumps(query_params, ensure_ascii=False), run_id),
+            )
+        )
         query_clock = time.perf_counter()
         with connection() as conn:
             conn.execute("PRAGMA query_only = ON")
@@ -1459,11 +1536,12 @@ def execute_report(report_id: int, supplied_parameters: dict[str, Any] | None = 
         metrics['output_ms'] = round((time.perf_counter() - output_clock) * 1000, 2)
         metrics['duration_ms'] = round((time.perf_counter() - started_clock) * 1000, 2)
         finished = utc_now()
-        with connection() as conn:
-            conn.execute(
+        run_write_transaction(
+            lambda conn: conn.execute(
                 "UPDATE runs SET status=?, finished_at=?, row_count=?, output_dir=?, metrics=? WHERE id=?",
                 ("success", iso(finished), len(rows), str(output_dir), json.dumps(metrics), run_id),
             )
+        )
         return get_run(run_id) or {"id": run_id, "status": "success"}
     except Exception as exc:
         _get_portal_runtime_log().log(
@@ -1474,14 +1552,18 @@ def execute_report(report_id: int, supplied_parameters: dict[str, Any] | None = 
             exc=exc,
         )
         metrics['duration_ms'] = round((time.perf_counter() - started_clock) * 1000, 2)
-        with connection() as conn:
-            conn.execute("UPDATE runs SET status=?, finished_at=?, error=?, metrics=? WHERE id=?",
-                         ("failed", iso(utc_now()), str(exc), json.dumps(metrics), run_id))
+        run_write_transaction(
+            lambda conn: conn.execute(
+                "UPDATE runs SET status=?, finished_at=?, error=?, metrics=? WHERE id=?",
+                ("failed", iso(utc_now()), str(exc), json.dumps(metrics), run_id),
+            )
+        )
         raise
     finally:
         # Execution never overwrites the plan, including edits made while a job runs.
-        with connection() as conn:
-            conn.execute("UPDATE reports SET last_run_at=? WHERE id=?", (iso(utc_now()), report_id))
+        run_write_transaction(
+            lambda conn: conn.execute("UPDATE reports SET last_run_at=? WHERE id=?", (iso(utc_now()), report_id))
+        )
 
 
 def get_run(run_id: int) -> dict[str, Any] | None:
@@ -1534,18 +1616,18 @@ class Scheduler:
             if report_id in self.active:
                 return False
             now = now or utc_now()
-            with connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+
+            def _reserve(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
                 row = conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
                 if not row:
                     raise ValueError("报表不存在")
                 report = row_to_report(row)
                 if scheduled_for is not None:
                     if not self.running or self.paused or not report["enabled"] or report["schedule_type"] == "manual":
-                        return False
+                        return False, None, None
                     due = parse_iso(report.get("next_run_at"))
                     if not due or report["next_run_at"] != scheduled_for or due > now:
-                        return False
+                        return False, None, None
                     # Reserve this occurrence before dispatch, on success AND failure.
                     # Missed occurrences are coalesced into one execution.
                     next_run = next_schedule_run(report, now)
@@ -1553,10 +1635,14 @@ class Scheduler:
                         step = timedelta(minutes=report["schedule_minutes"])
                         next_run = due + step * (int((now - due) // step) + 1)
                     conn.execute("UPDATE reports SET next_run_at=? WHERE id=?", (iso(next_run), report_id))
-                else:
-                    parameters = normalize_run_parameters(report, parameters)
+                    return True, report, parameters
+                return True, report, normalize_run_parameters(report, parameters)
+
+            should_run, report, resolved_params = run_write_transaction(_reserve)
+            if not should_run or report is None:
+                return False
             thread = threading.Thread(target=self._run_one,
-                                      args=(report_id, parameters, scheduled_for, report), daemon=True)
+                                      args=(report_id, resolved_params, scheduled_for, report), daemon=True)
             self.active[report_id] = thread
             thread.start()
             return True
@@ -1794,17 +1880,19 @@ class PortalHandler(BaseHTTPRequestHandler):
                 data = validate_report_payload(payload)
                 now = utc_now()
                 next_run = next_schedule_run(data, now)
-                with connection() as conn:
-                    cursor = conn.execute(
-                        """
-                        INSERT INTO reports
-                        (name, description, sql, chart_type, x_column, y_column, formulas, parameters, layout, output_formats,
-                         schedule_minutes, schedule_type, schedule_time, schedule_timezone, enabled, created_at, updated_at, next_run_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (data["name"], data["description"], data["sql"], data["chart_type"], data["x_column"], data["y_column"], json.dumps(data["formulas"], ensure_ascii=False), json.dumps(data["parameters"], ensure_ascii=False), json.dumps(data["layout"], ensure_ascii=False), json.dumps(data["output_formats"], ensure_ascii=False), data["schedule_minutes"], data["schedule_type"], data["schedule_time"], data["schedule_timezone"], int(data["enabled"]), iso(now), iso(now), iso(next_run)),
+                report_id = run_write_transaction(
+                    lambda conn: int(
+                        conn.execute(
+                            """
+                            INSERT INTO reports
+                            (name, description, sql, chart_type, x_column, y_column, formulas, parameters, layout, output_formats,
+                             schedule_minutes, schedule_type, schedule_time, schedule_timezone, enabled, created_at, updated_at, next_run_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (data["name"], data["description"], data["sql"], data["chart_type"], data["x_column"], data["y_column"], json.dumps(data["formulas"], ensure_ascii=False), json.dumps(data["parameters"], ensure_ascii=False), json.dumps(data["layout"], ensure_ascii=False), json.dumps(data["output_formats"], ensure_ascii=False), data["schedule_minutes"], data["schedule_type"], data["schedule_time"], data["schedule_timezone"], int(data["enabled"]), iso(now), iso(now), iso(next_run)),
+                        ).lastrowid
                     )
-                    report_id = cursor.lastrowid
+                )
                 self.send_json(get_report(report_id), HTTPStatus.CREATED)
             elif path.endswith("/duplicate") and path.startswith("/api/reports/"):
                 report_id = parse_id(path.split("/")[3])
@@ -1842,14 +1930,13 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             report_id = parse_id(path.split("/")[3])
             payload = self.read_json()
-            with connection() as conn:
+
+            def _update_report(conn: sqlite3.Connection) -> bool:
                 # Serialize reading and saving the plan with scheduler reservations.
                 # Otherwise an unrelated edit can restore an already-dispatched time.
-                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
                 if not row:
-                    self.send_json({"error": "报表不存在"}, HTTPStatus.NOT_FOUND)
-                    return
+                    return False
                 existing = row_to_report(row)
                 merged = {**existing, **payload}
                 if "schedule_minutes" in payload and "schedule_type" not in payload:
@@ -1864,6 +1951,11 @@ class PortalHandler(BaseHTTPRequestHandler):
                     """,
                     (data["name"], data["description"], data["sql"], data["chart_type"], data["x_column"], data["y_column"], json.dumps(data["formulas"], ensure_ascii=False), json.dumps(data["parameters"], ensure_ascii=False), json.dumps(data["layout"], ensure_ascii=False), json.dumps(data["output_formats"], ensure_ascii=False), data["schedule_minutes"], data["schedule_type"], data["schedule_time"], data["schedule_timezone"], int(data["enabled"]), iso(now), iso(next_run), report_id),
                 )
+                return True
+
+            if not run_write_transaction(_update_report):
+                self.send_json({"error": "报表不存在"}, HTTPStatus.NOT_FOUND)
+                return
             self.send_json(get_report(report_id))
         except (ValueError, json.JSONDecodeError, sqlite3.IntegrityError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -1878,9 +1970,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
                 return
             report_id = parse_id(path.split("/")[3])
-            with connection() as conn:
-                cursor = conn.execute("DELETE FROM reports WHERE id=?", (report_id,))
-            if cursor.rowcount == 0:
+            deleted = run_write_transaction(
+                lambda conn: conn.execute("DELETE FROM reports WHERE id=?", (report_id,)).rowcount
+            )
+            if deleted == 0:
                 self.send_json({"error": "报表不存在"}, HTTPStatus.NOT_FOUND)
             else:
                 self.send_json({"deleted": True})
