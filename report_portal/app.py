@@ -10,11 +10,13 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import importlib.util
 import json
 import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import tempfile
@@ -1983,11 +1985,58 @@ class PortalHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
-def main() -> None:
+def _load_web_daemon():
+    """动态加载公共后台脱离助手 D:\\codex\\web_daemon.py，缺失时安全降级。"""
+    candidates = [
+        ROOT.parent.parent / "web_daemon.py",
+        Path(r"D:\codex\web_daemon.py"),
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                existing = sys.modules.get("_codex_web_daemon")
+                if existing is not None and getattr(existing, "__file__", None):
+                    if Path(existing.__file__).resolve() == resolved:
+                        return existing
+                spec = importlib.util.spec_from_file_location("_codex_web_daemon", resolved)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+        except Exception:
+            continue
+    return None
+
+
+def _maybe_daemonize_portal(raw_argv: list[str], *, host: str, port: int) -> bool:
+    """按需将报表门户服务转入脱离终端窗口的后台守护进程。"""
+    mod = _load_web_daemon()
+    if mod is None or not hasattr(mod, "maybe_daemonize"):
+        return False
+    hint_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    daemonized, _ = mod.maybe_daemonize(
+        "statics-report-portal",
+        script=Path(__file__).resolve(),
+        argv=raw_argv,
+        cwd=ROOT,
+        log_dir=ROOT / "logs",
+        url_hint=f"http://{hint_host}:{port}",
+    )
+    return bool(daemonized)
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Report Portal")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
-    args = parser.parse_args()
+    parser.add_argument("--daemon", "--background", dest="daemon", action="store_true", help="强制转入脱离终端窗口的后台守护运行")
+    parser.add_argument("--foreground", action="store_true", help="强制留在当前终端前台运行（便于调试）")
+    args = parser.parse_args(raw_argv)
+    if _maybe_daemonize_portal(raw_argv, host=args.host, port=args.port):
+        return
     init_db()
     SCHEDULER.start()
     server = ThreadingHTTPServer((args.host, args.port), PortalHandler)
