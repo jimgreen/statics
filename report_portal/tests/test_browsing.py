@@ -1,7 +1,9 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -12,6 +14,18 @@ from report_portal.result_store import result_page, write_result_store
 
 
 class ResultBrowsing(unittest.TestCase):
+    def test_result_store_has_native_rtdb_tables_and_embedded_definitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_result_store(root, [{'value': 42}])
+            path = root / 'data.sqlite3'
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+                self.assertEqual(conn.execute('SELECT storage_format FROM rtdb_schema_database').fetchone(), ('native',))
+                self.assertEqual(conn.execute('SELECT table_name, eng_name FROM rtdb_schema_columns '
+                                              'WHERE primary_key=1 ORDER BY table_name').fetchall(),
+                                 [('result_metadata', 'id'), ('result_rows', 'row_number')])
+                self.assertEqual(conn.execute('SELECT data FROM result_rows WHERE row_number=0').fetchone(), ('[42]',))
+
     def test_numeric_sort_search_and_bounded_pages(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -44,6 +58,17 @@ class ResultBrowsing(unittest.TestCase):
             self.assertEqual(result_page(root, {})['items'], [{'value':123}])
             with patch('report_portal.result_store.write_result_store', side_effect=AssertionError('rebuilt')):
                 self.assertEqual(result_page(root, {})['total'], 1)
+
+    def test_existing_sqlite_store_can_be_read_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with closing(sqlite3.connect(root / 'data.sqlite')) as conn, conn:
+                conn.execute('CREATE TABLE metadata (columns_json TEXT, total INTEGER)')
+                conn.execute('INSERT INTO metadata VALUES (?, ?)', ('["名称"]', 1))
+                conn.execute('CREATE TABLE result_rows (row_number INTEGER PRIMARY KEY, data TEXT, search_text TEXT)')
+                conn.execute('INSERT INTO result_rows VALUES (?, ?, ?)', (0, '["示例"]', '示例'))
+            self.assertEqual(result_page(root, {'q': ['示例']})['items'], [{'名称': '示例'}])
+            self.assertFalse((root / 'data.sqlite3').exists())
 
 
 class PortalBrowsing(unittest.TestCase):

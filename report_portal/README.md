@@ -47,6 +47,13 @@ python .\report_portal\app.py
 
 打开 <http://127.0.0.1:8766>。如果需要 Excel 导出，请确保环境安装了 `openpyxl`；当前开发环境已具备该依赖。
 
+## 用 RTDB 查看数据库
+
+- 报表库启动时在同一事务内执行建表、字段迁移和 RTDB 内置结构登记。已有的 `report.db` 会补齐定义，RTDB 可按原表名直接查看 `reports` 和 `runs`。
+- RTDB 需支持原生 SQLite 内置结构（`storage_format='native'`）。在 RTDB Web 的数据库目录中选择 `report.db`，或用 `SQLiteDatabase(directory, database_file='report.db')` 打开。RTDB 以只读方式查看这些表。
+- 结构登记读取 SQLite 的实际字段和主键。新增的业务表需要有主键，表名和字段名需符合 RTDB 标识符规则。手工执行 DDL 后，可重启报表服务刷新定义。
+- 新生成的报表结果保存在各次运行目录的 `data.sqlite3`，包含 `result_metadata` 和 `result_rows` 的内置结构。旧 `data.sqlite` 和 `data.json` 仍可通过报表门户查询。
+
 ## 调度与运行规则
 
 - **仅手动**：保存后点击“保存并运行”，也可按 Ctrl+Enter；人工运行始终可用。
