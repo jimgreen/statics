@@ -2,15 +2,36 @@
 
 本目录按“网页定义/查询 + Python 自动生成 + 定时任务”的需求下载了以下 GitHub 项目。默认数据源可以使用 SQLite；商用数据库通过各项目的数据库驱动或 SQLAlchemy 连接 URL 接入。
 
-## 已实现的 Web 门户
+## 已实现的 Web 门户（`report_portal/`）
 
-`report_portal/` 是在这些组件基础上新增的轻量可运行 MVP，提供 Web 前后端闭环：报表定义（只读 SQL、图表、输出格式和间隔）、Excel 风格统计公式（最大值、最小值、平均值、求和、计数、历史曲线梯形积分）、可编辑单元格版式（字体、颜色、对齐、边框、合并/拆分和区域复制/粘贴）、单元格/图元独立数据源（静态值、主查询字段、独立 SQL、统计公式、动态表格和图表）、异步报表执行、调度进程启动/暂停/恢复/停止、运行历史、结果表格查询以及 HTML/Excel/CSV 下载。它默认使用本地 SQLite，并自动生成 `demo_sales` 示例表。启动方式：
+`report_portal/` 是在这些组件基础上实现的轻量零重依赖 Web 报表门户，提供完整的“定义 → 定时/人工执行 → 结果浏览 → 多格式导出”闭环：
+
+- **独立职责页面拆分**：按场景拆分为 `/definition`（报表定义，根路径 `/` 自动跳转）、`/results`（运行结果，按 `run_id` 联动）、`/history`（执行历史，按 `report_id` 联动）与 `/runtime-logs`（按天运行日志查看器），共用统一报表侧栏与调度状态。
+- **可视化定义与工作台改进**：支持只读 SQL 预览、网格版式设计器（字体/颜色/对齐/边框/合并拆分/区域复制粘贴）、单元格与图元独立数据源（静态值/主查询字段/独立 SQL/统计公式/动态表格/折线柱状饼图）、Excel 风格统计公式（`MAX`/`MIN`/`AVERAGE`/`SUM`/`COUNT`/`INTEGRAL`）、参数化报表（命名参数与默认值）、分区导航/折叠与固定保存栏、时区感知定时计划（仅手动/按间隔/每日指定时间）及 `.report.json` 定义导入导出。
+- **大结果浏览、缓存复用与多格式导出**：结果页按页加载明细（支持全量搜索与排序、统计卡片、查询耗时与数据源复用次数、按需加载完整 HTML 预览），历史页支持全量分页、错误详情与“复用参数”；支持异步导出 HTML、带原生图表的 XLSX、CSV 及 Word（DOCX）。
+- **结果存储 `data.sqlite3` 与 RTDB 元数据同步**：每次运行结果落盘于独立运行目录的 `data.sqlite3`（含 `result_metadata` 与 `result_rows`，兼容旧 `data.sqlite`/`data.json`）；通过 `report_portal/rtdb_schema.py`（`sync_rtdb_schema`）在同一事务内将 `report.db`（`reports`/`runs`）与 `data.sqlite3` 同步登记为 RTDB 原生结构（`storage_format='native'`，维护 `rtdb_schema_database`/`rtdb_schema_tables`/`rtdb_schema_columns`），可直接由 RTDB 原生只读打开。
+- **SQLite WAL 并发保护与按天运行日志**：数据库启用 SQLite **WAL 模式**、`busy_timeout`（30s）与写事务退避重试，避免长查询阻塞保存与调度；内置 `report_portal/runtime_log.py` 按天切分 `.log` 运行日志（默认 **90 天留存**自动清理、捕获调度与公式告警），提供 `/runtime-logs` 页面及 `/api/logs/{files,read,download,config,cleanup}` 接口。
+
+### 启动与验证
+
+默认监听 `http://127.0.0.1:8766`，默认数据库目录可通过 `REPORT_DB_DIR` / `REPORT_DB_PATH` 覆盖，输出目录可通过 `REPORT_OUTPUT_DIR` 覆盖：
 
 ```powershell
-python .\report_portal\app.py
+# 1. 安装可选导出依赖（openpyxl / python-docx / tzdata 等）
+python -m pip install -r .\report_portal\requirements.txt
+
+# 2. 推荐：后台脱离终端启动（关闭窗口不退出；前台调试加 -Foreground）
+.\report_portal\start.ps1
+
+# 3. 或直接运行入口（支持 --host / --port / --daemon / --foreground）
+python .\report_portal\app.py --host 127.0.0.1 --port 8766
+
+# 4. 回归测试（使用临时库，不修改生产数据）
+python -m unittest discover -s report_portal/tests -v
+python -m unittest report_portal/test_runtime_log.py -v
 ```
 
-浏览器访问 <http://127.0.0.1:8766>。详细说明见 [report_portal/README.md](report_portal/README.md)。
+浏览器访问 <http://127.0.0.1:8766>（日志页 `/runtime-logs`）。详细说明见 [report_portal/README.md](report_portal/README.md)。
 
 ## 已下载项目
 
